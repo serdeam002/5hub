@@ -80,14 +80,19 @@ function localStorage(root: string): Storage {
 }
 
 function s3Storage(): Storage {
-  const bucket = process.env.S3_BUCKET!;
+  const bucket = process.env.S3_BUCKET!.trim();
+  // Accept only the origin: a trailing "/bucket" (a common paste from the
+  // R2 dashboard) would otherwise make every request hit the wrong key.
+  const endpoint = process.env.S3_ENDPOINT?.trim()
+    ? new URL(process.env.S3_ENDPOINT.trim()).origin
+    : undefined;
   const client = new S3Client({
     region: process.env.S3_REGION || "auto",
-    endpoint: process.env.S3_ENDPOINT,
-    forcePathStyle: !!process.env.S3_ENDPOINT,
+    endpoint,
+    forcePathStyle: !!endpoint,
     credentials: {
-      accessKeyId: process.env.S3_ACCESS_KEY_ID ?? "",
-      secretAccessKey: process.env.S3_SECRET_ACCESS_KEY ?? "",
+      accessKeyId: (process.env.S3_ACCESS_KEY_ID ?? "").trim(),
+      secretAccessKey: (process.env.S3_SECRET_ACCESS_KEY ?? "").trim(),
     },
   });
   return {
