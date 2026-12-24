@@ -8,6 +8,9 @@ export type Session = { passcode: string; master: CryptoKey; baseUrl?: string };
 export type FileMeta = { id: string; name: string; type: string; size: number; uploadedAt: string };
 type Target = { url: string; direct: boolean };
 
+// Bump whenever the stored layout changes; the server refuses uploads from older pages.
+export const FORMAT_VERSION = "3";
+
 const dec = new TextDecoder();
 const enc = new TextEncoder();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -17,6 +20,7 @@ async function api<T>(s: Session, path: string, init: { method?: string; json?: 
     method: init.method ?? (init.json ? "POST" : "GET"),
     headers: {
       "x-passcode": s.passcode,
+      "x-format": FORMAT_VERSION,
       ...(init.json ? { "content-type": "application/json" } : {}),
     },
     body: init.json ? JSON.stringify(init.json) : undefined,
