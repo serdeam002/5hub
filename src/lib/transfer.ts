@@ -1,6 +1,6 @@
 // Browser-side upload/download: encrypt/decrypt per chunk, talk to storage directly.
 import {
-  CHUNK_SIZE, HEADER_LEN, chunkCount, chunkRange, concat, createFileDecryptor,
+  HEADER_LEN, chunkCount, chunkRange, plainSpan, concat, createFileDecryptor,
   createFileEncryptor, fromB64, openSmall, sealSmall, toB64,
 } from "./fcrypto.ts";
 
@@ -73,7 +73,8 @@ export async function uploadFile(
     const enc_ = await createFileEncryptor(s.master);
     let sent = 0;
     for (let i = 0; i < n; i++) {
-      const plain = new Uint8Array(await file.slice(i * CHUNK_SIZE, Math.min(file.size, (i + 1) * CHUNK_SIZE)).arrayBuffer());
+      const span = plainSpan(i, file.size);
+      const plain = new Uint8Array(await file.slice(span.start, span.end).arrayBuffer());
       const ct = await enc_.encryptChunk(i, plain, i === n - 1);
       const body = i === 0 ? concat(enc_.header, ct) : ct;
       const target = await api<Target>(s, `/api/uploads/${id}/parts`, { json: { uploadId, n: i + 1 } });

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import {
   HEADER_LEN, TAG_LEN, chunkCount, chunkRange, concat,
-  createFileDecryptor, createFileEncryptor, deriveMasterKey, openSmall, sealSmall,
+  createFileDecryptor, createFileEncryptor, deriveMasterKey, openSmall, plainSpan, sealSmall,
 } from "./fcrypto.ts";
 
 const salt = new Uint8Array(16).fill(7);
@@ -15,7 +15,8 @@ async function encryptAll(data: Uint8Array) {
   const n = chunkCount(data.length, CH);
   const cts: Uint8Array[] = [];
   for (let i = 0; i < n; i++) {
-    cts.push(await e.encryptChunk(i, data.subarray(i * CH, Math.min(data.length, (i + 1) * CH)), i === n - 1));
+    const sp = plainSpan(i, data.length, CH);
+    cts.push(await e.encryptChunk(i, data.subarray(sp.start, sp.end), i === n - 1));
   }
   return { header: e.header, cts, n };
 }
@@ -63,4 +64,21 @@ test("meta seal/open", async () => {
   assert.equal(new TextDecoder().decode(await openSmall(master, sealed)), '{"a":1}');
   sealed[sealed.length - 1] ^= 1;
   await assert.rejects(openSmall(master, sealed));
+});
+
+test("every part except the last is exactly the same size (R2 requirement)", async () => {
+  for (const len of [0, 1, 970, 971, 972, 1970, 1971, 2971, 5000]) {
+    const { header, cts, n } = await encryptAll(randomBytes(len));
+    const sizes = cts.map((c, i) => c.length + (i === 0 ? header.length : 0));
+    for (let i = 0; i < n - 1; i++) assert.equal(sizes[i], CH + TAG_LEN, `len ${len} part ${i}`);
+    assert.ok(sizes[n - 1] <= CH + TAG_LEN);
+    // ranges tile the stored object exactly, with no gaps
+    let next = 0;
+    for (let i = 0; i < n; i++) {
+      const r = chunkRange(i, len, CH);
+      assert.equal(r.start, next);
+      assert.equal(r.end - r.start + 1, sizes[i]);
+      next = r.end + 1;
+    }
+  }
 });

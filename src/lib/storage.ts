@@ -119,6 +119,11 @@ function local(root: string): LocalStorage {
       if (nums.length === 0 || nums.some((v, i) => v !== i + 1)) {
         throw new Error("Upload parts are missing or not contiguous");
       }
+      // mirror R2's rule so local runs catch it: all parts but the last must be equal size
+      const sizes = await Promise.all(nums.map(async (v) => (await fs.stat(path.join(dir, String(v)))).size));
+      if (sizes.slice(0, -1).some((n) => n !== sizes[0])) {
+        throw new Error("Upload parts must all be the same size except the last");
+      }
       const dest = file(key);
       await fs.mkdir(path.dirname(dest), { recursive: true });
       const out = await fs.open(dest, "w");

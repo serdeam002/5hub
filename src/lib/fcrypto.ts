@@ -73,15 +73,28 @@ function chunkAad(i: number, last: boolean): Bytes {
   return a;
 }
 
-export const chunkCount = (size: number, chunk = CHUNK_SIZE) =>
-  Math.max(1, Math.ceil(size / chunk));
+// Every stored part must be exactly chunk+TAG bytes (R2 requires equal part sizes except
+// the last), so chunk 0 carries HEADER_LEN fewer plaintext bytes to make room for the header.
+const firstLen = (chunk: number) => chunk - HEADER_LEN;
+
+export function chunkCount(size: number, chunk = CHUNK_SIZE) {
+  const first = firstLen(chunk);
+  return size <= first ? 1 : 1 + Math.ceil((size - first) / chunk);
+}
+
+/** Half-open plaintext span [start, end) of chunk i. */
+export function plainSpan(i: number, size: number, chunk = CHUNK_SIZE) {
+  const first = firstLen(chunk);
+  const start = i === 0 ? 0 : first + (i - 1) * chunk;
+  const end = i === 0 ? Math.min(size, first) : Math.min(size, start + chunk);
+  return { start, end };
+}
 
 /** Inclusive byte range of chunk i inside the stored object (chunk 0 includes the header). */
 export function chunkRange(i: number, size: number, chunk = CHUNK_SIZE) {
-  const n = chunkCount(size, chunk);
-  const plainLen = i === n - 1 ? size - i * chunk : chunk;
-  const start = i === 0 ? 0 : HEADER_LEN + i * (chunk + TAG_LEN);
-  const end = HEADER_LEN + i * (chunk + TAG_LEN) + plainLen + TAG_LEN - 1;
+  const { start: ps, end: pe } = plainSpan(i, size, chunk);
+  const start = i * (chunk + TAG_LEN);
+  const end = start + (i === 0 ? HEADER_LEN : 0) + (pe - ps) + TAG_LEN - 1;
   return { start, end };
 }
 

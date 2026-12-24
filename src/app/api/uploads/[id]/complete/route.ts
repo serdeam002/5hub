@@ -12,7 +12,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     await finishUpload(id, body.uploadId, Buffer.from(body.meta, "base64"));
   } catch (e) {
     if (e instanceof RangeError) return bad("metadata ไม่ถูกต้อง");
-    return bad("ปิดการอัปโหลดไม่สำเร็จ: ชิ้นไฟล์ไม่ครบ", 409);
+    console.error(`[uploads] complete failed for ${id}:`, e);
+    const reason = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+    return bad(`ปิดการอัปโหลดไม่สำเร็จ (${reason.slice(0, 200)})`, 409);
   }
   return Response.json({ ok: true }, { status: 201 });
 }
