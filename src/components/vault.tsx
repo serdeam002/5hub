@@ -25,14 +25,16 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
+import { deriveMasterKey, fromB64 } from "@/lib/fcrypto";
+import {
+  downloadFile,
+  listFiles,
+  uploadFile,
+  type FileMeta,
+  type Session,
+} from "@/lib/transfer";
 
-type FileMeta = {
-  id: string;
-  name: string;
-  type: string;
-  size: number;
-  uploadedAt: string;
-};
 type Upload = { name: string; pct: number };
 
 const STORAGE_KEY = "5hub-passcode";
@@ -57,41 +59,50 @@ async function errorOf(res: Response) {
   }
 }
 
+async function openSession(passcode: string): Promise<Session> {
+  const res = await fetch("/api/auth", { method: "POST", headers: { "x-passcode": passcode } });
+  if (!res.ok) throw new Error(await errorOf(res));
+  const { salt } = (await res.json()) as { salt: string };
+  return { passcode, master: await deriveMasterKey(passcode, fromB64(salt)) };
+}
+
 export function Vault() {
-  const [passcode, setPasscode] = useState<string | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
   const [ready, setReady] = useState(false);
 
   // restore session (tab-scoped) after a refresh
   useEffect(() => {
     const saved = sessionStorage.getItem(STORAGE_KEY);
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    if (saved) setPasscode(saved);
-    setReady(true);
+    (saved ? openSession(saved).catch(() => null) : Promise.resolve(null)).then((s) => {
+      if (s) setSession(s);
+      else sessionStorage.removeItem(STORAGE_KEY);
+      setReady(true);
+    });
   }, []);
 
   if (!ready) return null;
-  if (!passcode) {
+  if (!session) {
     return (
       <Unlock
-        onUnlock={(code) => {
-          sessionStorage.setItem(STORAGE_KEY, code);
-          setPasscode(code);
+        onUnlock={(s) => {
+          sessionStorage.setItem(STORAGE_KEY, s.passcode);
+          setSession(s);
         }}
       />
     );
   }
   return (
     <Files
-      passcode={passcode}
+      session={session}
       onLock={() => {
         sessionStorage.removeItem(STORAGE_KEY);
-        setPasscode(null);
+        setSession(null);
       }}
     />
   );
 }
 
-function Unlock({ onUnlock }: { onUnlock: (code: string) => void }) {
+function Unlock({ onUnlock }: { onUnlock: (s: Session) => void }) {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -99,12 +110,7 @@ function Unlock({ onUnlock }: { onUnlock: (code: string) => void }) {
     e.preventDefault();
     setBusy(true);
     try {
-      const res = await fetch("/api/auth", {
-        method: "POST",
-        headers: { "x-passcode": code },
-      });
-      if (!res.ok) throw new Error(await errorOf(res));
-      onUnlock(code);
+      onUnlock(await openSession(code));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "เกิดข้อผิดพลาด");
       setCode("");
@@ -153,109 +159,145 @@ function Unlock({ onUnlock }: { onUnlock: (code: string) => void }) {
   );
 }
 
-function Files({
-  passcode,
-  onLock,
-}: {
-  passcode: string;
-  onLock: () => void;
-}) {
+function Files({ session, onLock }: { session: Session; onLock: () => void }) {
   const [files, setFiles] = useState<FileMeta[] | null>(null);
   const [uploads, setUploads] = useState<Record<string, Upload>>({});
+  const [downloads, setDownloads] = useState<Record<string, number>>({});
   const [dragging, setDragging] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
   const input = useRef<HTMLInputElement>(null);
 
-  const headers = useCallback(() => ({ "x-passcode": passcode }), [passcode]);
-
   const load = useCallback(async () => {
-    const res = await fetch("/api/files", { headers: headers() });
-    if (res.status === 401 || res.status === 429) {
-      toast.error(await errorOf(res));
-      onLock();
-      return;
+    try {
+      const { files, unreadable } = await listFiles(session);
+      setFiles(files);
+      if (unreadable > 0) {
+        toast.error(`มี ${unreadable} ไฟล์ที่ถอดรหัสไม่ได้ (อาจเป็นไฟล์เวอร์ชันเก่า)`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "โหลดรายการไม่สำเร็จ");
+      if (err instanceof Error && /รหัสผ่าน|เกินไป/.test(err.message)) onLock();
     }
-    if (!res.ok) {
-      toast.error(await errorOf(res));
-      return;
-    }
-    setFiles(((await res.json()) as { files: FileMeta[] }).files);
-  }, [headers, onLock]);
+  }, [session, onLock]);
 
   useEffect(() => {
+    // initial data load; setState happens after awaited network calls
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     void load();
   }, [load]);
 
-  function uploadOne(file: File) {
+  async function uploadOne(file: File) {
     const tmp = crypto.randomUUID();
     setUploads((u) => ({ ...u, [tmp]: { name: file.name, pct: 0 } }));
-    const done = () =>
-      setUploads((u) => {
-        const { [tmp]: _drop, ...rest } = u;
+    try {
+      await uploadFile(file, session, (f) =>
+        setUploads((u) => (u[tmp] ? { ...u, [tmp]: { name: file.name, pct: Math.round(f * 100) } } : u)),
+      );
+      toast.success(`ฝาก "${file.name}" แล้ว`);
+      void load();
+    } catch (err) {
+      toast.error(`${file.name}: ${err instanceof Error ? err.message : "อัปโหลดไม่สำเร็จ"}`);
+    } finally {
+      setUploads(({ [tmp]: _drop, ...rest }) => {
         void _drop;
         return rest;
       });
-
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/files");
-    xhr.setRequestHeader("x-passcode", passcode);
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) {
-        const pct = Math.round((e.loaded / e.total) * 100);
-        setUploads((u) => (u[tmp] ? { ...u, [tmp]: { name: file.name, pct } } : u));
-      }
-    };
-    xhr.onload = () => {
-      done();
-      if (xhr.status === 201) {
-        toast.success(`ฝาก "${file.name}" แล้ว`);
-        void load();
-      } else {
-        let msg = "อัปโหลดไม่สำเร็จ";
-        try {
-          msg = (JSON.parse(xhr.responseText) as { error?: string }).error ?? msg;
-        } catch {}
-        toast.error(`${file.name}: ${msg}`);
-      }
-    };
-    xhr.onerror = () => {
-      done();
-      toast.error(`${file.name}: เชื่อมต่อไม่ได้`);
-    };
-    const body = new FormData();
-    body.append("file", file);
-    xhr.send(body);
+    }
   }
 
   function pick(list: FileList | null) {
     if (!list) return;
-    Array.from(list).forEach(uploadOne);
+    Array.from(list).forEach((f) => void uploadOne(f));
     if (input.current) input.current.value = "";
   }
 
   async function download(f: FileMeta) {
+    if (f.id in downloads) return;
+    setDownloads((d) => ({ ...d, [f.id]: 0 }));
     try {
-      const res = await fetch(`/api/files/${f.id}`, { headers: headers() });
-      if (!res.ok) throw new Error(await errorOf(res));
-      const url = URL.createObjectURL(await res.blob());
+      const blob = await downloadFile(f, session, (p) =>
+        setDownloads((d) => ({ ...d, [f.id]: Math.round(p * 100) })),
+      );
+      const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
       a.download = f.name;
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "ดาวน์โหลดไม่สำเร็จ");
+    } finally {
+      setDownloads(({ [f.id]: _drop, ...rest }) => {
+        void _drop;
+        return rest;
+      });
     }
+  }
+
+  async function deleteRequest(f: FileMeta) {
+    const res = await fetch(`/api/files/${f.id}`, {
+      method: "DELETE",
+      headers: { "x-passcode": session.passcode },
+    });
+    if (!res.ok) throw new Error(await errorOf(res));
+  }
+
+  function forget(ids: string[]) {
+    const gone = new Set(ids);
+    setFiles((cur) => cur?.filter((x) => !gone.has(x.id)) ?? null);
+    setSelected((cur) => new Set([...cur].filter((id) => !gone.has(id))));
   }
 
   async function remove(f: FileMeta) {
     if (!confirm(`ลบ "${f.name}" ถาวร?`)) return;
-    const res = await fetch(`/api/files/${f.id}`, {
-      method: "DELETE",
-      headers: headers(),
+    try {
+      await deleteRequest(f);
+      forget([f.id]);
+      toast.success("ลบแล้ว");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "ลบไม่สำเร็จ");
+    }
+  }
+
+  const chosen = (files ?? []).filter((f) => selected.has(f.id));
+  const allSelected = !!files?.length && chosen.length === files.length;
+
+  function toggle(id: string, on: boolean) {
+    setSelected((cur) => {
+      const next = new Set(cur);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
     });
-    if (!res.ok) return toast.error(await errorOf(res));
-    setFiles((cur) => cur?.filter((x) => x.id !== f.id) ?? null);
-    toast.success("ลบแล้ว");
+  }
+
+  async function downloadSelected() {
+    setBulkBusy(true);
+    try {
+      // one at a time: keeps memory low and avoids browsers blocking a burst of downloads
+      for (const f of chosen) await download(f);
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function removeSelected() {
+    const list = chosen;
+    if (list.length === 0) return;
+    const preview = list.slice(0, 5).map((f) => `• ${f.name}`).join("\n");
+    const more = list.length > 5 ? `\n… และอีก ${list.length - 5} ไฟล์` : "";
+    if (!confirm(`ลบ ${list.length} ไฟล์ถาวร? ย้อนกลับไม่ได้\n\n${preview}${more}`)) return;
+    setBulkBusy(true);
+    try {
+      const results = await Promise.allSettled(list.map(deleteRequest));
+      forget(list.filter((_, i) => results[i].status === "fulfilled").map((f) => f.id));
+      const failed = results.filter((r) => r.status === "rejected").length;
+      if (failed) toast.error(`ลบไม่สำเร็จ ${failed} จาก ${list.length} ไฟล์`);
+      else toast.success(`ลบ ${list.length} ไฟล์แล้ว`);
+    } finally {
+      setBulkBusy(false);
+    }
   }
 
   const pending = Object.entries(uploads);
@@ -269,7 +311,7 @@ function Files({
           </div>
           <div>
             <h1 className="font-heading text-xl font-semibold leading-tight">5hub</h1>
-            <p className="text-sm text-muted-foreground">ที่ฝากไฟล์เข้ารหัส AES-256</p>
+            <p className="text-sm text-muted-foreground">เข้ารหัสในเบราว์เซอร์ด้วย AES-256 ก่อนส่ง</p>
           </div>
         </div>
         <Button variant="outline" size="sm" onClick={onLock}>
@@ -315,7 +357,7 @@ function Files({
                 <div className="flex justify-between gap-2 text-sm">
                   <span className="truncate">{u.name}</span>
                   <span className="text-muted-foreground">
-                    {u.pct < 100 ? `${u.pct}%` : "กำลังเข้ารหัส…"}
+                    {u.pct}%
                   </span>
                 </div>
                 <Progress value={u.pct} />
@@ -328,8 +370,32 @@ function Files({
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
+            {!!files?.length && (
+              <Checkbox
+                aria-label="เลือกทั้งหมด"
+                checked={allSelected}
+                indeterminate={chosen.length > 0 && !allSelected}
+                disabled={bulkBusy}
+                onCheckedChange={(on) =>
+                  setSelected(on ? new Set(files.map((f) => f.id)) : new Set())
+                }
+              />
+            )}
             ไฟล์ของคุณ
             {files && <Badge variant="secondary">{files.length}</Badge>}
+            {chosen.length > 0 && (
+              <div className="ml-auto flex items-center gap-2">
+                <span className="text-sm font-normal text-muted-foreground">
+                  เลือก {chosen.length}
+                </span>
+                <Button size="sm" variant="outline" disabled={bulkBusy} onClick={downloadSelected}>
+                  <Download /> ดาวน์โหลด
+                </Button>
+                <Button size="sm" variant="destructive" disabled={bulkBusy} onClick={removeSelected}>
+                  <Trash2 /> ลบ
+                </Button>
+              </div>
+            )}
           </CardTitle>
         </CardHeader>
         <CardContent>
@@ -345,6 +411,12 @@ function Files({
             <ul className="divide-y">
               {files.map((f) => (
                 <li key={f.id} className="flex items-center gap-3 py-3">
+                  <Checkbox
+                    aria-label={`เลือก ${f.name}`}
+                    checked={selected.has(f.id)}
+                    disabled={bulkBusy}
+                    onCheckedChange={(on) => toggle(f.id, on)}
+                  />
                   <FileIcon className="size-5 shrink-0 text-muted-foreground" />
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-medium">{f.name}</p>
@@ -357,14 +429,20 @@ function Files({
                     variant="ghost"
                     size="icon"
                     aria-label={`ดาวน์โหลด ${f.name}`}
+                    disabled={f.id in downloads}
                     onClick={() => download(f)}
                   >
-                    <Download />
+                    {f.id in downloads ? (
+                      <span className="text-xs tabular-nums">{downloads[f.id]}%</span>
+                    ) : (
+                      <Download />
+                    )}
                   </Button>
                   <Button
                     variant="ghost"
                     size="icon"
                     aria-label={`ลบ ${f.name}`}
+                    disabled={bulkBusy}
                     onClick={() => remove(f)}
                   >
                     <Trash2 />

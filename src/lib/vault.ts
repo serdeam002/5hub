@@ -1,138 +1,115 @@
-import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
-import {
-  VAULT_SALT_LEN,
-  decrypt,
-  deriveMasterKey,
-  encrypt,
-  newVaultSalt,
-} from "./crypto";
-import { getStorage } from "./storage";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { getStorage, type Target } from "./storage";
 
-export type FileMeta = {
-  id: string;
-  name: string;
-  type: string;
-  size: number;
-  uploadedAt: string;
-};
+// The server never sees plaintext or keys: files and metadata are encrypted in the
+// browser. The server only checks the passcode, hands out storage URLs and lists objects.
 
-export const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-export const maxUploadBytes = () =>
-  (Number(process.env.MAX_UPLOAD_MB) || 100) * 1024 * 1024;
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const MAX_PARTS = 10_000; // S3 multipart limit => ~80 GB per file at 8 MiB parts
+const MAX_META_BYTES = 64 * 1024;
 
 const expectedPasscode = () => process.env.ACCESS_PASSCODE || "1145";
-
 const sha = (s: string) => createHash("sha256").update(s).digest();
-export function passcodeMatches(candidate: string): boolean {
-  return timingSafeEqual(sha(candidate), sha(expectedPasscode()));
-}
+export const passcodeMatches = (c: string) => timingSafeEqual(sha(c), sha(expectedPasscode()));
 
 // ---- brute-force throttle (in-memory, per client IP) ----
 const MAX_FAILS = 10;
 const WINDOW_MS = 15 * 60 * 1000;
 const fails = new Map<string, { n: number; first: number }>();
+const clientIp = (req: Request) =>
+  req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
 
-export function clientIp(req: Request): string {
-  return req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
-}
-
-/** Returns a Response to send back if the request must be rejected, else the master key. */
-export async function authorize(
-  req: Request,
-): Promise<{ key: Buffer } | { error: Response }> {
+/** Returns an error Response to send back, or null when the passcode is valid. */
+export function authorize(req: Request): Response | null {
   const ip = clientIp(req);
   const rec = fails.get(ip);
   if (rec && Date.now() - rec.first > WINDOW_MS) fails.delete(ip);
   const cur = fails.get(ip);
   if (cur && cur.n >= MAX_FAILS) {
-    return {
-      error: Response.json(
-        { error: "ลองรหัสผิดหลายครั้งเกินไป กรุณารอ 15 นาที" },
-        { status: 429 },
-      ),
-    };
+    return Response.json({ error: "ลองรหัสผิดหลายครั้งเกินไป กรุณารอ 15 นาที" }, { status: 429 });
   }
-  const passcode = req.headers.get("x-passcode") ?? "";
-  if (!passcodeMatches(passcode)) {
+  if (!passcodeMatches(req.headers.get("x-passcode") ?? "")) {
     fails.set(ip, { n: (cur?.n ?? 0) + 1, first: cur?.first ?? Date.now() });
-    return { error: Response.json({ error: "รหัสผ่านไม่ถูกต้อง" }, { status: 401 }) };
+    return Response.json({ error: "รหัสผ่านไม่ถูกต้อง" }, { status: 401 });
   }
   fails.delete(ip);
-  return { key: await deriveMasterKey(passcode, await vaultSalt()) };
+  return null;
 }
 
-// ---- vault-wide salt, stored next to the data ----
+export const bad = (msg: string, status = 400) => Response.json({ error: msg }, { status });
+export async function readJson(req: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const v = await req.json();
+    return v && typeof v === "object" ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+const binKey = (id: string) => `files/${id}.bin`;
+const metaKey = (id: string) => `files/${id}.meta`;
+
+// ---- public vault salt (key-derivation salt; not secret) ----
 let saltCache: Buffer | undefined;
-async function vaultSalt(): Promise<Buffer> {
+export async function getVaultSalt(): Promise<Buffer> {
   if (saltCache) return saltCache;
   const st = getStorage();
   let salt = await st.get("vault.salt");
   if (!salt) {
-    await st.putIfAbsent("vault.salt", newVaultSalt());
+    // Never mint a new salt over existing data: that would orphan every file.
+    if ((await st.list("files/")).length > 0) {
+      throw new Error("vault.salt is missing but encrypted files exist");
+    }
+    await st.putIfAbsent("vault.salt", randomBytes(16));
     salt = await st.get("vault.salt");
   }
-  if (!salt || salt.length !== VAULT_SALT_LEN) throw new Error("Corrupt vault.salt");
+  if (!salt || salt.length !== 16) throw new Error("Corrupt vault.salt");
   return (saltCache = salt);
 }
 
-// ---- operations ----
-export async function saveFile(
-  key: Buffer,
-  file: { name: string; type: string; data: Buffer },
-): Promise<FileMeta> {
-  const st = getStorage();
+// ---- uploads ----
+export async function startUpload() {
   const id = randomUUID();
-  const meta: FileMeta = {
-    id,
-    name: file.name,
-    type: file.type || "application/octet-stream",
-    size: file.data.length,
-    uploadedAt: new Date().toISOString(),
-  };
-  // data first, meta last: a file only shows up in the list once fully stored
-  await st.put(`files/${id}.bin`, encrypt(file.data, key));
-  await st.put(`files/${id}.meta`, encrypt(Buffer.from(JSON.stringify(meta)), key));
-  return meta;
+  return { id, uploadId: await getStorage().createUpload(binKey(id)) };
 }
 
-export async function listFiles(key: Buffer): Promise<FileMeta[]> {
+export const validUploadId = (v: unknown): v is string =>
+  typeof v === "string" && v.length > 0 && v.length <= 1024 && /^[A-Za-z0-9._~+=/-]+$/.test(v);
+
+export async function partTarget(id: string, uploadId: string, n: number): Promise<Target> {
+  if (!Number.isInteger(n) || n < 1 || n > MAX_PARTS) throw new RangeError("part out of range");
+  return getStorage().partTarget(binKey(id), uploadId, n);
+}
+
+export async function finishUpload(id: string, uploadId: string, meta: Buffer) {
+  if (meta.length === 0 || meta.length > MAX_META_BYTES) throw new RangeError("bad meta size");
   const st = getStorage();
-  const metaKeys = (await st.list("files/")).filter((k) => k.endsWith(".meta"));
-  const metas = await Promise.all(
-    metaKeys.map(async (k) => {
-      try {
-        const blob = await st.get(k);
-        return blob ? (JSON.parse(decrypt(blob, key).toString()) as FileMeta) : null;
-      } catch {
-        return null;
-      }
+  await st.completeUpload(binKey(id), uploadId);
+  // meta last: a file only appears in the list once its data is fully stored
+  await st.put(metaKey(id), meta);
+}
+
+export const cancelUpload = (id: string, uploadId: string) =>
+  getStorage().abortUpload(binKey(id), uploadId);
+
+// ---- listing / reading / deleting ----
+export async function listFiles(): Promise<{ id: string; meta: string }[]> {
+  const st = getStorage();
+  const keys = (await st.list("files/")).filter((k) => k.endsWith(".meta"));
+  const items = await Promise.all(
+    keys.map(async (k) => {
+      const id = k.slice("files/".length, -".meta".length);
+      const blob = UUID_RE.test(id) ? await st.get(k) : null;
+      return blob ? { id, meta: blob.toString("base64") } : null;
     }),
   );
-  return metas
-    .filter((m): m is FileMeta => m !== null)
-    .sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt));
+  return items.filter((x): x is { id: string; meta: string } => x !== null);
 }
 
-export async function readFile(
-  key: Buffer,
-  id: string,
-): Promise<{ meta: FileMeta; data: Buffer } | null> {
-  const st = getStorage();
-  const [metaBlob, dataBlob] = await Promise.all([
-    st.get(`files/${id}.meta`),
-    st.get(`files/${id}.bin`),
-  ]);
-  if (!metaBlob || !dataBlob) return null;
-  return {
-    meta: JSON.parse(decrypt(metaBlob, key).toString()) as FileMeta,
-    data: decrypt(dataBlob, key),
-  };
-}
+export const fileTarget = (id: string) => getStorage().readTarget(binKey(id));
 
-export async function removeFile(id: string): Promise<void> {
+export async function removeFile(id: string) {
   const st = getStorage();
-  await st.delete(`files/${id}.meta`); // hide first
-  await st.delete(`files/${id}.bin`);
+  await st.delete(metaKey(id)); // hide first
+  await st.delete(binKey(id));
 }

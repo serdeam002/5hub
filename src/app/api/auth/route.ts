@@ -1,8 +1,8 @@
-import { authorize } from "@/lib/vault";
+import { authorize, getVaultSalt } from "@/lib/vault";
 
-// Verifies the passcode (rate-limited) without touching any files.
+// Verifies the passcode (rate-limited) and returns the public key-derivation salt.
 export async function POST(req: Request) {
-  const auth = await authorize(req);
-  if ("error" in auth) return auth.error;
-  return Response.json({ ok: true });
+  const denied = authorize(req);
+  if (denied) return denied;
+  return Response.json({ salt: (await getVaultSalt()).toString("base64") });
 }
